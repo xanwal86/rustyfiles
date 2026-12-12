@@ -35,6 +35,7 @@ pub mod brightness;
 pub mod btaudio;
 pub mod media;
 pub mod network;
+pub mod netspeed;
 pub mod inuse;
 pub mod power;
 pub mod radio;
