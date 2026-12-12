@@ -1,4 +1,4 @@
-//! The right island's own status buttons (safe removal, Windows Security, the input language, network, volume): their order and
+//! The right island's own status buttons (safe removal, Windows Security, the input language, network, volume, battery, network speed): their order and
 //! which of them are shown. Pure: the saved lists in, the buttons to draw out.
 //!
 //! WHY (a user of 0.7.1, with a picture of the four symbols: "will be useful if we can swap icons here"). The order was fixed in the
@@ -29,12 +29,14 @@ pub enum Status {
     /// Not a button of its own in the settings: it goes with the input language ([`Status::Language`]: shown, hidden and moved with
     /// it, directly before it, as on Windows' taskbar: [`drawn`]), so it is not in [`Status::ALL`] nor in the saved lists.
     ImeMode,
+    /// The speed of the connection: the bytes a second coming in (down arrow) over those going out (up arrow). Shown unless hidden.
+    NetSpeed,
 }
 
 impl Status {
     /// The usual order (what the island had while the order was fixed; the input language stands where Windows' own taskbar has it,
     /// before the network symbol).
-    pub const ALL: [Status; 6] = [Status::Eject, Status::Security, Status::Language, Status::Network, Status::Volume, Status::Battery];
+    pub const ALL: [Status; 7] = [Status::Eject, Status::Security, Status::Language, Status::Network, Status::Volume, Status::Battery, Status::NetSpeed];
 
     /// The name in the settings file.
     pub fn key(self) -> &'static str {
@@ -46,6 +48,7 @@ impl Status {
             Status::Volume => "volume",
             Status::Battery => "battery",
             Status::ImeMode => "ime-mode",
+            Status::NetSpeed => "netspeed",
         }
     }
 
@@ -55,14 +58,14 @@ impl Status {
 }
 
 /// All the buttons in the saved order, completed as the module says.
-pub fn order(saved: &[String]) -> [Status; 6] {
-    let mut out: Vec<Status> = Vec::with_capacity(6);
+pub fn order(saved: &[String]) -> [Status; 7] {
+    let mut out: Vec<Status> = Vec::with_capacity(7);
     for s in saved.iter().filter_map(|k| Status::from_key(k)).chain(Status::ALL) {
         if !out.contains(&s) {
             out.push(s);
         }
     }
-    [out[0], out[1], out[2], out[3], out[4], out[5]]
+    [out[0], out[1], out[2], out[3], out[4], out[5], out[6]]
 }
 
 /// Whether the settings hide this button.
@@ -83,11 +86,10 @@ pub fn shown(saved: &[String], hidden: &[String], removable: bool, languages: bo
 /// What the island draws: [`shown`], and the IME's mode directly before the input language while the window in front types through
 /// an IME (`mode`).
 ///
-/// WHY THE TWO TOGETHER, AND THE MODE ALSO WITHOUT A SECOND INPUT METHOD (Windows 11's taskbar, looked at with the IMEs Mozkey, Google
-/// Japanese Input, Microsoft IME and Meltype, and with US English added): the taskbar has the mode's symbol and, after it, one button
-/// for the input methods, which shows the IME in use by its icon or a keyboard's language by its short name ("ENG") and lists them
-/// all; the symbol is there only while the window types through an IME. With a single input method there is nothing to list, and the
-/// symbol stands alone where the pair would.
+/// WHY THE TWO TOGETHER, AND THE MODE ALSO WITHOUT A SECOND LAYOUT (issue 453; Windows 11's taskbar, looked at with Japanese IMEs
+/// and with US English added): the taskbar has the mode's symbol and, after it, the button that switches the input; the symbol is
+/// there only while the window types through an IME. With a single layout there is nothing to switch to, and the symbol stands alone
+/// where the pair would.
 pub fn drawn(saved: &[String], hidden: &[String], removable: bool, languages: bool, mode: bool, battery: bool) -> Vec<Status> {
     let mut out = shown(saved, hidden, removable, languages || mode, battery);
     if let Some(at) = out.iter().position(|s| *s == Status::Language) {
@@ -184,53 +186,54 @@ mod tests {
     const N: Status = Status::Network;
     const V: Status = Status::Volume;
     const B: Status = Status::Battery;
+    const X: Status = Status::NetSpeed;
 
     #[test]
     fn with_nothing_saved_the_buttons_stand_in_the_usual_order() {
         assert_eq!(order(&[]), Status::ALL);
-        assert_eq!(Status::ALL, [E, S, L, N, V, B]);
+        assert_eq!(Status::ALL, [E, S, L, N, V, B, X]);
         assert_eq!(shown(&[], &[], true, true, true), Status::ALL.to_vec());
-        assert_eq!(shown(&[], &[], true, true, false), [E, S, L, N, V], "no battery: no battery button");
+        assert_eq!(shown(&[], &[], true, true, false), [E, S, L, N, V, X], "no battery: no battery button");
         // safe removal is there only while there is something to remove, the language only with more than one layout
-        assert_eq!(shown(&[], &[], false, true, false), [S, L, N, V]);
-        assert_eq!(shown(&[], &[], true, false, false), [E, S, N, V]);
-        assert_eq!(shown(&[], &[], false, false, false), [S, N, V], "what the island always had");
+        assert_eq!(shown(&[], &[], false, true, false), [S, L, N, V, X]);
+        assert_eq!(shown(&[], &[], true, false, false), [E, S, N, V, X]);
+        assert_eq!(shown(&[], &[], false, false, false), [S, N, V, X], "what the island always had, and the speed");
     }
 
     #[test]
     fn a_saved_order_is_followed_and_a_list_from_another_version_loses_no_button() {
-        assert_eq!(order(&keys(&["volume", "network", "language", "security", "eject"])), [V, N, L, S, E, B]);
+        assert_eq!(order(&keys(&["volume", "network", "language", "security", "eject"])), [V, N, L, S, E, B, X]);
         // a list from before the language button names four: the language follows them
-        assert_eq!(order(&keys(&["volume", "network", "security", "eject"])), [V, N, S, E, L, B]);
+        assert_eq!(order(&keys(&["volume", "network", "security", "eject"])), [V, N, S, E, L, B, X]);
         // a list that names only some: the rest follow in the usual order
-        assert_eq!(order(&keys(&["volume"])), [V, E, S, L, N, B]);
+        assert_eq!(order(&keys(&["volume"])), [V, E, S, L, N, B, X]);
         // an unknown key (a later version's), a key named twice, spaces around a key
-        assert_eq!(order(&keys(&["bluetooth", "network", " volume ", "network"])), [N, V, E, S, L, B]);
+        assert_eq!(order(&keys(&["bluetooth", "network", " volume ", "network"])), [N, V, E, S, L, B, X]);
     }
 
     #[test]
     fn hidden_buttons_are_left_out_and_the_others_keep_their_order() {
         let order_ = keys(&["volume", "security", "network", "eject", "language"]);
-        assert_eq!(shown(&order_, &keys(&["security"]), true, true, false), [V, N, E, L]);
-        assert_eq!(shown(&order_, &keys(&["security", "nonsense", "volume"]), false, false, false), [N]);
-        assert_eq!(shown(&order_, &keys(&["language"]), true, true, false), [V, S, N, E], "a hidden language button stays hidden with two layouts");
+        assert_eq!(shown(&order_, &keys(&["security"]), true, true, false), [V, N, E, L, X]);
+        assert_eq!(shown(&order_, &keys(&["security", "nonsense", "volume"]), false, false, false), [N, X]);
+        assert_eq!(shown(&order_, &keys(&["language"]), true, true, false), [V, S, N, E, X], "a hidden language button stays hidden with two layouts");
         // all hidden: none (the island then has its clock and its bell)
-        assert!(shown(&order_, &keys(&["eject", "security", "network", "volume", "language"]), true, true, false).is_empty());
-        assert_eq!(shown(&order_, &keys(&["eject", "security", "network", "volume", "language"]), true, true, true), [B], "a battery shows unless hidden");
+        assert!(shown(&order_, &keys(&["eject", "security", "network", "volume", "language", "netspeed"]), true, true, false).is_empty());
+        assert_eq!(shown(&order_, &keys(&["eject", "security", "network", "volume", "language", "netspeed"]), true, true, true), [B], "a battery shows unless hidden");
         assert!(is_hidden(&keys(&["volume"]), V) && !is_hidden(&keys(&["volume"]), N));
     }
 
     #[test]
     fn a_button_moves_one_place_and_stays_at_an_end() {
-        assert_eq!(moved(&[], V, -1), keys(&["eject", "security", "language", "volume", "network", "battery"]));
-        assert_eq!(moved(&[], E, 1), keys(&["security", "eject", "language", "network", "volume", "battery"]));
-        assert_eq!(moved(&[], E, -1), keys(&["eject", "security", "language", "network", "volume", "battery"]), "the first stays first");
-        assert_eq!(moved(&[], B, 1), keys(&["eject", "security", "language", "network", "volume", "battery"]), "the last stays last");
+        assert_eq!(moved(&[], V, -1), keys(&["eject", "security", "language", "volume", "network", "battery", "netspeed"]));
+        assert_eq!(moved(&[], E, 1), keys(&["security", "eject", "language", "network", "volume", "battery", "netspeed"]));
+        assert_eq!(moved(&[], E, -1), keys(&["eject", "security", "language", "network", "volume", "battery", "netspeed"]), "the first stays first");
+        assert_eq!(moved(&[], X, 1), keys(&["eject", "security", "language", "network", "volume", "battery", "netspeed"]), "the last stays last");
         // two moves bring the last two places up; a big number is one step
         let once = moved(&[], V, -5);
-        assert_eq!(moved(&once, V, -1), keys(&["eject", "security", "volume", "language", "network", "battery"]));
+        assert_eq!(moved(&once, V, -1), keys(&["eject", "security", "volume", "language", "network", "battery", "netspeed"]));
         // a saved list with rubbish in it is written back clean and whole
-        assert_eq!(moved(&keys(&["x", "volume"]), S, 1), keys(&["volume", "eject", "language", "security", "network", "battery"]));
+        assert_eq!(moved(&keys(&["x", "volume"]), S, 1), keys(&["volume", "eject", "language", "security", "network", "battery", "netspeed"]));
     }
 
     #[test]
@@ -246,13 +249,13 @@ mod tests {
     #[test]
     fn a_row_dragged_onto_another_takes_its_place() {
         // eject, security, language, network, volume
-        assert_eq!(placed(&[], V, 0), keys(&["volume", "eject", "security", "language", "network", "battery"]));
-        assert_eq!(placed(&[], E, 4), keys(&["security", "language", "network", "volume", "eject", "battery"]));
-        assert_eq!(placed(&[], E, 2), keys(&["security", "language", "eject", "network", "volume", "battery"]), "down: it stands where the row it was dropped on stood");
-        assert_eq!(placed(&[], V, 1), keys(&["eject", "volume", "security", "language", "network", "battery"]), "up: the same");
-        assert_eq!(placed(&[], N, 3), keys(&["eject", "security", "language", "network", "volume", "battery"]), "onto its own row: as it was");
-        assert_eq!(placed(&[], N, 99), keys(&["eject", "security", "language", "volume", "battery", "network"]), "past the end is the end");
-        assert_eq!(placed(&keys(&["x", "volume"]), E, 0), keys(&["eject", "volume", "security", "language", "network", "battery"]), "written back whole and clean");
+        assert_eq!(placed(&[], V, 0), keys(&["volume", "eject", "security", "language", "network", "battery", "netspeed"]));
+        assert_eq!(placed(&[], E, 4), keys(&["security", "language", "network", "volume", "eject", "battery", "netspeed"]));
+        assert_eq!(placed(&[], E, 2), keys(&["security", "language", "eject", "network", "volume", "battery", "netspeed"]), "down: it stands where the row it was dropped on stood");
+        assert_eq!(placed(&[], V, 1), keys(&["eject", "volume", "security", "language", "network", "battery", "netspeed"]), "up: the same");
+        assert_eq!(placed(&[], N, 3), keys(&["eject", "security", "language", "network", "volume", "battery", "netspeed"]), "onto its own row: as it was");
+        assert_eq!(placed(&[], N, 99), keys(&["eject", "security", "language", "volume", "battery", "netspeed", "network"]), "past the end is the end");
+        assert_eq!(placed(&keys(&["x", "volume"]), E, 0), keys(&["eject", "volume", "security", "language", "network", "battery", "netspeed"]), "written back whole and clean");
     }
 
     #[test]
@@ -274,9 +277,9 @@ mod tests {
     fn a_dropped_button_stands_where_it_was_dropped_and_the_others_keep_their_order() {
         let all = Status::ALL.to_vec(); // eject, security, language, network, volume
         // the last to the front, the first to the end, one step to the right
-        assert_eq!(dropped(&[], &all, V, 0), Some(keys(&["volume", "eject", "security", "language", "network", "battery"])));
-        assert_eq!(dropped(&[], &all, E, 5), Some(keys(&["security", "language", "network", "volume", "eject", "battery"])));
-        assert_eq!(dropped(&[], &all, S, 3), Some(keys(&["eject", "language", "security", "network", "volume", "battery"])));
+        assert_eq!(dropped(&[], &all, V, 0), Some(keys(&["volume", "eject", "security", "language", "network", "battery", "netspeed"])));
+        assert_eq!(dropped(&[], &all, E, 5), Some(keys(&["security", "language", "network", "volume", "eject", "battery", "netspeed"])));
+        assert_eq!(dropped(&[], &all, S, 3), Some(keys(&["eject", "language", "security", "network", "volume", "battery", "netspeed"])));
         // on its own place: nothing to save
         assert_eq!(dropped(&[], &all, S, 1), None);
         assert_eq!(dropped(&[], &all, S, 2), None);
@@ -284,26 +287,26 @@ mod tests {
         assert_eq!(dropped(&[], &[S, N, V], E, 0), None);
         // from a saved order
         let saved = keys(&["volume", "network", "security", "eject", "language"]);
-        assert_eq!(dropped(&saved, &[V, N, S, E, L], E, 1), Some(keys(&["volume", "eject", "network", "security", "language", "battery"])));
+        assert_eq!(dropped(&saved, &[V, N, S, E, L], E, 1), Some(keys(&["volume", "eject", "network", "security", "language", "battery", "netspeed"])));
     }
 
     #[test]
     fn buttons_that_are_not_shown_keep_their_places_when_another_is_dropped() {
         // no removable drive and one layout: the island shows security, network, volume; the other two keep their places in the list
         let shown_ = [S, N, V];
-        assert_eq!(dropped(&[], &shown_, V, 0), Some(keys(&["eject", "volume", "security", "language", "network", "battery"])));
-        assert_eq!(dropped(&[], &shown_, S, 3), Some(keys(&["eject", "language", "network", "volume", "security", "battery"])));
+        assert_eq!(dropped(&[], &shown_, V, 0), Some(keys(&["eject", "volume", "security", "language", "network", "battery", "netspeed"])));
+        assert_eq!(dropped(&[], &shown_, S, 3), Some(keys(&["eject", "language", "network", "volume", "security", "battery", "netspeed"])));
         // security is hidden and stands between the two that are shown: network dropped after volume goes directly after volume
         let shown_ = [N, V];
         let saved = keys(&["network", "security", "volume", "eject", "language"]);
-        assert_eq!(dropped(&saved, &shown_, N, 2), Some(keys(&["security", "volume", "network", "eject", "language", "battery"])));
-        assert_eq!(dropped(&saved, &shown_, V, 0), Some(keys(&["volume", "network", "security", "eject", "language", "battery"])));
+        assert_eq!(dropped(&saved, &shown_, N, 2), Some(keys(&["security", "volume", "network", "eject", "language", "battery", "netspeed"])));
+        assert_eq!(dropped(&saved, &shown_, V, 0), Some(keys(&["volume", "network", "security", "eject", "language", "battery", "netspeed"])));
         // whatever is dropped where, the result names every button once and the dropped one stands where it was dropped
         for which in shown_ {
             for insert in 0..=shown_.len() {
                 if let Some(new) = dropped(&saved, &shown_, which, insert) {
                     assert_eq!(order(&new).map(|s| s.key().to_string()).to_vec(), new, "whole and clean");
-                    let now: Vec<Status> = shown(&new, &keys(&["security"]), false, false, false);
+                    let now: Vec<Status> = shown(&new, &keys(&["security", "netspeed"]), false, false, false);
                     assert_eq!(now.len(), 2);
                     let at = now.iter().position(|s| *s == which).unwrap();
                     assert_eq!(at, if insert == 0 { 0 } else { 1 }, "{which:?} dropped at {insert} stands there");
@@ -325,18 +328,18 @@ mod tests {
     #[test]
     fn the_ime_mode_goes_with_the_input_language() {
         const M: Status = Status::ImeMode;
-        assert_eq!(drawn(&[], &[], false, true, true, false), [S, M, L, N, V], "the mode, then the input methods' button");
-        assert_eq!(drawn(&[], &[], false, false, true, false), [S, M, N, V], "one input method: the mode alone, where the pair stands");
-        assert_eq!(drawn(&[], &[], false, true, false, false), [S, L, N, V], "a keyboard without an IME in front: no mode");
-        assert_eq!(drawn(&[], &[], false, false, false, false), [S, N, V]);
-        assert_eq!(drawn(&[], &keys(&["language"]), false, true, true, false), [S, N, V], "hidden with it");
+        assert_eq!(drawn(&[], &[], false, true, true, false), [S, M, L, N, V, X], "the mode, then the input language's button");
+        assert_eq!(drawn(&[], &[], false, false, true, false), [S, M, N, V, X], "one layout: the mode alone, where the pair stands");
+        assert_eq!(drawn(&[], &[], false, true, false, false), [S, L, N, V, X], "a keyboard without an IME in front: no mode");
+        assert_eq!(drawn(&[], &[], false, false, false, false), [S, N, V, X]);
+        assert_eq!(drawn(&[], &keys(&["language"]), false, true, true, false), [S, N, V, X], "hidden with it");
         assert!(Status::from_key("ime-mode").is_none() && !Status::ALL.contains(&M), "not a row of its own");
         let pair = drawn(&[], &[], false, true, true, false);
-        let last = Some(keys(&["eject", "security", "network", "volume", "language", "battery"]));
-        assert_eq!(dropped(&[], &pair, M, 5), last, "the mode dragged: the pair moves");
-        assert_eq!(dropped(&[], &pair, L, 5), last);
-        assert_eq!(dropped(&[], &pair, N, 1), Some(keys(&["eject", "security", "network", "language", "volume", "battery"])), "before the pair");
+        let last = Some(keys(&["eject", "security", "network", "volume", "battery", "netspeed", "language"]));
+        assert_eq!(dropped(&[], &pair, M, 6), last, "the mode dragged: the pair moves");
+        assert_eq!(dropped(&[], &pair, L, 6), last);
+        assert_eq!(dropped(&[], &pair, N, 1), Some(keys(&["eject", "security", "network", "language", "volume", "battery", "netspeed"])), "before the pair");
         let alone = drawn(&[], &[], false, false, true, false);
-        assert_eq!(dropped(&[], &alone, M, 4), last, "the mode alone moves the language's place");
+        assert_eq!(dropped(&[], &alone, M, 5), last, "the mode alone moves the language's place");
     }
 }
