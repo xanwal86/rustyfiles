@@ -1,8 +1,8 @@
 //! The right island: a network and a volume symbol (they show the real state and open our own control centre, `control_centre.rs`;
 //! with "rustyfiles denetim merkezini kullan" off they open Windows' quick settings as before), a thin separator, the time and the date in two
 //! lines (they open our own calendar panel, `cal_view.rs`; Windows' notification centre and calendar with "rustyfiles takvimini kullan"
-//! off) and a bell (our own notification panel, `notif_view.rs`, with a badge carrying the count of notifications while there are
-//! any; Windows' notification centre with "rustyfiles bildirim panelini kullan" off). All of it is the user's
+//! off) and a bell (our own notification panel, `notif_view.rs`, with a small dot while there are notifications; Windows' notification
+//! centre with "rustyfiles bildirim panelini kullan" off). All of it is the user's
 //! own click on that element; nothing here ever presses a key by itself.
 //!
 //! THE SYMBOLS follow the system: the volume symbol is the level in steps, muted, or no sound device; the network symbol is Ethernet,
@@ -60,15 +60,15 @@ pub struct RightIsland {
     /// One of the island's own buttons is held, or dragged to another place.
     status_press: Option<StatusPress>,
     /// The input language of the window in front and how many keyboard layouts the user has (`rf_win::inputlang`; the primary
-    /// monitor's island reads it). The button is there with two input methods or more, and the IME's mode while the window in front
-    /// types through an IME.
+    /// monitor's island reads it). The button is there with two layouts or more, and the IME's mode while the window in front types
+    /// through an IME.
     lang: rf_win::inputlang::Current,
     /// The own control the pointer rests on, for its tooltip (`own_hover`).
     tip_on: Option<OwnTip>,
-    /// The icons of the IMEs the button has shown, by text service (`rf_win::inputlang::ImeTool::clsid`): read once each, on a worker.
-    ime_icons: std::collections::HashMap<String, Option<std::sync::Arc<RenderImage>>>,
     /// A part of a wheel notch turned over the volume symbol and not used yet (a touchpad turns in small parts).
     vol_rest: f32,
+    /// The connection's speed, as the island last read it (`None` before the second reading, or with no connection).
+    net_speed: Option<rf_win::sysstatus::netspeed::Speed>,
 }
 
 /// A button held on one of the island's own buttons, from the press to the release.
@@ -83,23 +83,12 @@ struct StatusPress {
 /// The right island's symbols (network, volume, the bell…), dock units: sized to sit within the 20-unit separator
 /// height and balance with the 16-unit tray icons, language label, and two-line clock inside the 32-unit button.
 const STATUS_GLYPH: f32 = 18.0;
-/// The bell's badge, dock units (issue 1953: the 8-unit dot was easy to miss): macOS' dock badge, an accent pill over the glyph's
-/// top-right corner with the count of notifications in it. As tall as a digit needs, never narrower than it is tall, and as wide as
-/// its digits are.
-const BELL_BADGE_H: f32 = 14.0;
-const BELL_BADGE_PAD: f32 = 3.5;
-const BELL_BADGE_TEXT: f32 = 10.0;
-const BELL_BADGE_TOP: f32 = 0.0;
-const BELL_BADGE_RIGHT: f32 = 0.0;
-/// From this many notifications the badge reads "99+": a fourth digit would not fit inside the button.
-const BELL_BADGE_MAX: usize = 99;
+const BELL_DOT_TOP: f32 = 7.0;
+const BELL_DOT_RIGHT: f32 = 8.0;
+const BELL_DOT_SIZE: f32 = 8.0;
 
 /// How often the pointer is looked at while one of the island's own buttons is held (the tray strip's rate).
 const STATUS_POLL: Duration = Duration::from_millis(16);
-
-/// The size the IMEs' icons are read at, device px (drawn at 20 units on the input language's button and 20 px in its list: sharp up
-/// to about 160 % scale, and still clear above it).
-const IME_ICON_PX: u32 = 32;
 
 /// How often the removable drives are looked at (off the UI thread: a few system calls).
 const DRIVES_EVERY: Duration = Duration::from_secs(3);
@@ -111,6 +100,11 @@ const LANG_EVERY: Duration = Duration::from_millis(350);
 const LANG_IDLE: Duration = Duration::from_secs(5);
 /// The longest the worker looks without telling the island anything (the island may be gone: then the looking ends).
 const LANG_ROUND: Duration = Duration::from_secs(10);
+
+/// How often the connection's byte counters are read while the speed button is shown.
+const NETSPEED_EVERY: Duration = Duration::from_secs(1);
+/// How often the island only looks whether the speed button is shown (no system call) while it is not.
+const NETSPEED_IDLE: Duration = Duration::from_secs(5);
 
 impl RightIsland {
     pub fn new(glass: Rc<RefCell<IslandGlass>>, mon: MonId, lines: ClockLines, content: Content, cx: &mut Context<Self>) -> Self {
@@ -143,10 +137,10 @@ impl RightIsland {
                             loop {
                                 let mut now = read_language();
                                 // (no window in front for a moment, as between two windows, is not a change of language; for two
-                                // readings in a row it is the desktop, and the IME's mode becomes "×", as on Windows' taskbar)
+                                // readings in a row it is the desktop, and the IME's mode becomes a cross, as on Windows' taskbar)
                                 empty = if now.no_window { empty + 1 } else { 0 };
                                 now.no_window = empty >= 2;
-                                let same = now.no_window == prev.no_window && now.layouts == prev.layouts && now.methods == prev.methods && now.has_ime == prev.has_ime && ((now.code == prev.code && now.ime == prev.ime && now.mode == prev.mode && now.ime_layout == prev.ime_layout && now.tool == prev.tool) || now.code.is_empty());
+                                let same = now.no_window == prev.no_window && now.layouts == prev.layouts && now.has_ime == prev.has_ime && ((now.code == prev.code && now.ime == prev.ime && now.mode == prev.mode && now.ime_layout == prev.ime_layout) || now.code.is_empty());
                                 if !same || began.elapsed() >= LANG_ROUND {
                                     return now;
                                 }
@@ -159,8 +153,44 @@ impl RightIsland {
                 }
             })
             .detach();
+            // The connection's speed (the speed button): the bytes counted by Windows for the adapter the connection is on, read
+            // once a second on a worker, and only while the button is shown (otherwise one look every few seconds at whether it is).
+            cx.spawn(async move |this, cx| {
+                use rf_win::sysstatus::{netspeed, network};
+                let (mut sampler, mut on) = (netspeed::Sampler::default(), None);
+                loop {
+                    let Ok(wanted) = this.update(cx, |me, cx| me.status_buttons(cx).contains(&Status::NetSpeed)) else { break };
+                    if !wanted {
+                        sampler.reset();
+                        if this.update(cx, |me, cx| me.set_net_speed(None, cx)).is_err() {
+                            break;
+                        }
+                        cx.background_executor().timer(NETSPEED_IDLE).await;
+                        continue;
+                    }
+                    let adapter = network::snapshot().and_then(|s| s.adapter);
+                    // (another adapter has other counters: the first reading on it only starts the count)
+                    if adapter != on {
+                        sampler.reset();
+                        on = adapter;
+                    }
+                    let reading = cx.background_executor().spawn(async move { adapter.and_then(|a| netspeed::octets(&a)) }).await;
+                    let speed = match reading {
+                        Some((received, sent)) => sampler.push(std::time::Instant::now(), received, sent),
+                        None => {
+                            sampler.reset();
+                            None
+                        }
+                    };
+                    if this.update(cx, |me, cx| me.set_net_speed(speed, cx)).is_err() {
+                        break;
+                    }
+                    cx.background_executor().timer(NETSPEED_EVERY).await;
+                }
+            })
+            .detach();
         }
-        let mut island = RightIsland { glass, mon, content, lines, seconds: clock_seconds_on(cx), clock_task: None, reported, tray_extra: 0.0, focus: None, drives_read: false, status_press: None, lang: Default::default(), vol_rest: 0.0, tip_on: None, ime_icons: Default::default() };
+        let mut island = RightIsland { glass, mon, content, lines, seconds: clock_seconds_on(cx), clock_task: None, reported, tray_extra: 0.0, focus: None, drives_read: false, status_press: None, lang: Default::default(), vol_rest: 0.0, tip_on: None, net_speed: None };
         cx.observe_global::<super::sysstate::SysState>(|_, cx| cx.notify()).detach();
         island.start_clock(cx);
         island
@@ -199,37 +229,12 @@ impl RightIsland {
             now.ime = self.lang.ime.clone();
             now.mode = self.lang.mode;
             now.ime_layout = self.lang.ime_layout;
-            now.tool = self.lang.tool.clone();
             // (the desktop in front with an IME in use: nothing to type in, the mode is a cross (`ime_off`), and the window's mode is
-            // not kept; the IME's button stays. A reading that has not seen the desktop twice yet, as the first of the worker's next
-            // round, keeps it.)
+            // not kept. A reading that has not seen the desktop twice yet, as the first of the worker's next round, keeps it.)
             now.no_window |= self.lang.no_window;
             if now.no_window && now.ime_layout {
                 (now.ime, now.mode) = (String::new(), None);
             }
-        }
-        // The input language's picture with an IME: the IME in use by its own icon, as Windows' taskbar shows it (read from the IME's
-        // file once, on a worker).
-        if let Some(tool) = now.tool.clone()
-            && !self.ime_icons.contains_key(&tool.clsid)
-        {
-            self.ime_icons.insert(tool.clsid.clone(), None);
-            cx.spawn(async move |this, cx| {
-                let bgra = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let (file, index) = tool.icon.clone()?;
-                        super::icons::load_bgra(&[rf_win::dock::IconSource::Resource { file, index }], IME_ICON_PX)
-                    })
-                    .await;
-                let _ = this.update(cx, |me, cx| {
-                    if let Some(img) = bgra.and_then(super::icons::to_image) {
-                        me.ime_icons.insert(tool.clsid.clone(), Some(img));
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
         }
         if now != self.lang {
             self.lang = now;
@@ -250,6 +255,23 @@ impl RightIsland {
         self.lang.clone()
     }
 
+    /// A click on the input language: asks the window in front for the next keyboard layout, and the button shows it at once (the
+    /// next reading confirms it, or shows the old one again when the window did not take the request).
+    ///
+    /// WHY HERE, ON THE ISLAND ITSELF (issue 173: "After clicking on the language bar icon, the docks just disappeared"): the click is
+    /// handled while this island is being updated, and the button used to be set through the island's handle, which updated the same
+    /// island a second time: the toolkit stops the process for that.
+    fn switch_language(&mut self, cx: &mut Context<Self>) {
+        match rf_win::inputlang::switch_foreground_to_next() {
+            Some(code) => {
+                let mut now = self.lang.clone();
+                now.code = code;
+                self.set_language(now, cx);
+            }
+            None => log::info!("dock: the input language was not switched (no window in front, or one layout)"),
+        }
+    }
+
     /// A click on the IME's mode: what a click on Windows' own symbol does, a Japanese IME on or off (あ/A), a Chinese or Korean one
     /// between its letters and Latin ones (中/英, 가/A; `rf_win::inputlang::toggled`). The IME is asked with a short time limit: on a
     /// worker, and the island shows what it reads after.
@@ -264,6 +286,14 @@ impl RightIsland {
         .detach();
     }
 
+    /// The speed was read: the button follows it (the island is drawn again only when the numbers changed).
+    fn set_net_speed(&mut self, speed: Option<rf_win::sysstatus::netspeed::Speed>, cx: &mut Context<Self>) {
+        if self.net_speed != speed {
+            self.net_speed = speed;
+            cx.notify();
+        }
+    }
+
     /// The island's own buttons to draw now, in the user's order and without the ones the user hid (the settings `dock_status_order`
     /// and `dock_status_hidden`; `status_order::drawn`: the IME's mode with the input language). Safe removal is among them only while
     /// there is something to remove. They are the primary monitor's: a secondary monitor's island has none.
@@ -272,23 +302,15 @@ impl RightIsland {
             return Vec::new();
         }
         let (removable, languages, mode) = (!super::eject_view::drives(cx).is_empty(), self.lang.languages(), !self.lang.ime.is_empty() || self.ime_off());
-        let list = match cx.try_global::<crate::settings::Settings>() {
+        match cx.try_global::<crate::settings::Settings>() {
             Some(s) => status_order::drawn(&s.dock_status_order, &s.dock_status_hidden, removable, languages, mode, super::sysstate::has_battery(cx)),
             None => status_order::drawn(&[], &[], removable, languages, mode, super::sysstate::has_battery(cx)),
-        };
-        // the tray strip leaves Windows Security's own icon out while this button is drawn (tray_feed: no second shield)
-        super::tray_feed::SECURITY_BUTTON_SHOWN.store(list.contains(&Status::Security), std::sync::atomic::Ordering::Relaxed);
-        list
+        }
     }
 
     /// Nothing can be typed in while an IME is in use (the desktop in front): the IME's mode is a cross, as on Windows' taskbar.
     fn ime_off(&self) -> bool {
         self.lang.no_window && self.lang.ime_layout
-    }
-
-    /// The icon of the IME in use, once it was read: the input language's picture while the window in front types through an IME.
-    fn lang_icon(&self) -> Option<std::sync::Arc<RenderImage>> {
-        self.lang.tool.as_ref().and_then(|t| self.ime_icons.get(&t.clsid).cloned().flatten())
     }
 
     /// The drives were read (by this island's own look every few seconds): kept where the panel reads them too, and when they
@@ -312,7 +334,7 @@ impl RightIsland {
     /// one's, a button's width, and the glass they stand in as it is drawn now.
     fn status_geo(&self, cx: &App) -> Option<(i32, i32, i32, rf_win::dock::layout::Rect)> {
         let glass = rf_win::dock::layout::edge_axes(super::host::current_glass_rect_on(self.mon, Kind::Right, cx)?, super::host::dock_edge(cx));
-        let unit = super::host::side_unit_on(self.mon, cx)?;
+        let unit = super::host::dock_unit_on(self.mon, cx)?;
         let u = |v: f32| rf_win::dock::layout::px(v, unit);
         Some((glass.left + u(plan::SIDE_PAD + self.tray_extra), u(plan::BUTTON + plan::RIGHT_GAP), u(plan::BUTTON), glass))
     }
@@ -385,7 +407,7 @@ impl RightIsland {
                     }
                 } else if self.status_hit(sp.which, cursor, cx) {
                     if sp.which == Status::Language {
-                        self.open_methods_menu(cx);
+                        self.switch_language(cx);
                     } else if sp.which == Status::ImeMode {
                         self.toggle_ime(cx);
                     } else {
@@ -476,68 +498,17 @@ impl RightIsland {
         let offered = if self.mon.is_home() { super::island_menu::offered(self.lang.shown(), super::sysstate::has_battery(cx)) } else { Vec::new() };
         let tray = self.mon.is_home() && super::tray_strip::shape(cx).is_some();
         let req = super::island_menu::MenuRequest { kind: Kind::Right, spot, mon: self.mon, offered, tray, anchor_x: x as f32, glass: self.glass.clone(), ime: None };
-        // The IME's mode: its menu has the IME's modes and settings first, as Windows' own does. The window that types and its mode
-        // are read now, before the menu takes the keyboard; the IME is asked with a short time limit and the registry is read, so on a
-        // worker, and the menu opens after.
+        // The IME's mode: its menu has the IME's modes first, as Windows' own does. The window that types and its mode are read now,
+        // before the menu takes the keyboard; the IME is asked with a short time limit, so on a worker, and the menu opens after.
         if spot == super::island_menu::Spot::Status(Status::ImeMode) {
             cx.spawn(async move |_, cx| {
-                let ime = cx
-                    .background_executor()
-                    .spawn(async {
-                        // (the IME in use, when it can be told: only its settings, as its own menu on Windows' taskbar has; else
-                        // every IME's)
-                        let tools = rf_win::inputlang::ime_tools();
-                        let active = rf_win::inputlang::active_tool(&tools);
-                        let tools = match active {
-                            Some(i) => tools.into_iter().skip(i).take(1).collect(),
-                            None => tools,
-                        };
-                        super::island_menu::ImeMenu { target: rf_win::inputlang::japanese_ime_of_foreground(), tools, ..Default::default() }
-                    })
-                    .await;
-                cx.update(|cx| super::island_menu::open(super::island_menu::MenuRequest { ime: Some(ime), ..req }, cx));
+                let target = cx.background_executor().spawn(async { rf_win::inputlang::japanese_ime_of_foreground() }).await;
+                cx.update(|cx| super::island_menu::open(super::island_menu::MenuRequest { ime: Some(super::island_menu::ImeMenu { target }), ..req }, cx));
             })
             .detach();
             return;
         }
         super::island_menu::open(req, cx);
-    }
-
-    /// A click on the input language: the user's input methods to switch to, the one in use ticked, as Windows 11's taskbar lists
-    /// them on a click on its button (`rf_win::inputlang::methods_of`: each keyboard layout, and each IME in its language's place).
-    /// Read on a worker (registry reads and the window in front's threads), and the menu opens after. The list is read again here,
-    /// not the one the reading of the indicator keeps, so an IME just added is in it.
-    fn open_methods_menu(&mut self, cx: &mut Context<Self>) {
-        let Some((x, _)) = geo::cursor() else { return };
-        let spot = super::island_menu::Spot::Status(Status::Language);
-        let offered = if self.mon.is_home() { super::island_menu::offered(self.lang.shown(), super::sysstate::has_battery(cx)) } else { Vec::new() };
-        let tray = self.mon.is_home() && super::tray_strip::shape(cx).is_some();
-        let req = super::island_menu::MenuRequest { kind: Kind::Right, spot, mon: self.mon, offered, tray, anchor_x: x as f32, glass: self.glass.clone(), ime: None };
-        cx.spawn(async move |_, cx| {
-            let ime = cx
-                .background_executor()
-                .spawn(async move {
-                    use rf_win::inputlang as il;
-                    let tools = il::methods_of(&il::layouts(), &il::ime_tools(), il::layout_name);
-                    let active = il::of_foreground().and_then(|(_, layout)| il::active_method(&tools, layout));
-                    // (each IME's own icon, read from its file, for its row; a keyboard layout has none)
-                    let icons: Vec<_> = tools
-                        .iter()
-                        .map(|t| t.icon.clone().and_then(|(file, index)| super::icons::load_bgra(&[rf_win::dock::IconSource::Resource { file, index }], IME_ICON_PX)))
-                        .collect();
-                    // (each row's language by the name Windows' list gives it, and a keyboard layout's short name for its icon's place)
-                    let langs = tools.iter().map(|t| il::language_name(t.lang)).collect();
-                    let codes = tools.iter().map(|t| if t.layout != 0 { il::code(t.layout) } else { String::new() }).collect();
-                    // (nothing to list, as when the layouts could not be read: the button's usual menu instead of an empty one)
-                    let only = !tools.is_empty();
-                    (super::island_menu::ImeMenu { target: None, tools, active, switch: true, only, icons: Vec::new(), langs, codes }, icons)
-                })
-                .await;
-            let (mut ime, icons) = ime;
-            ime.icons = icons.into_iter().map(|b| b.and_then(super::icons::to_image)).collect();
-            cx.update(|cx| super::island_menu::open(super::island_menu::MenuRequest { ime: Some(ime), ..req }, cx));
-        })
-        .detach();
     }
 
     /// A left press at `at`: the second of a double click on the empty glass shows the desktop (again: brings the windows back), as
@@ -553,7 +524,7 @@ impl RightIsland {
     /// `None` off the glass and on a tray icon (and on the chevron for a left double click, so double-clicking it never minimizes windows).
     fn spot_at(&self, at: Point<Pixels>, for_menu: bool, cx: &App) -> Option<super::island_menu::Spot> {
         use super::island_menu::Spot;
-        let k = super::host::side_size_on(self.mon, cx);
+        let k = super::host::size_on(self.mon, cx);
         let [ml, mt, ..] = super::host::insets_on(self.mon, Kind::Right, cx).margins;
         let point = ((f32::from(at.x) - ml) / k, (f32::from(at.y) - mt) / k);
         let point = if super::host::vertical(cx) { (point.1, point.0) } else { point };
@@ -615,7 +586,7 @@ impl RightIsland {
     /// Where one of the island's own controls is on the screen (device px), with its tip's text.
     fn own_anchor(&self, which: OwnTip, cx: &App) -> Option<super::tray_tip::Anchor> {
         let glass = rf_win::dock::layout::edge_axes(super::host::current_glass_rect_on(self.mon, Kind::Right, cx)?, super::host::dock_edge(cx));
-        let unit = super::host::side_unit_on(self.mon, cx)?;
+        let unit = rf_win::dock::size::unit(super::host::home_work(cx)?.0, super::look::dock_size(cx));
         let clock_w = if super::host::vertical(cx) { plan::CLOCK_H } else { plan::clock_width(&self.lines) };
         let (controls, first_button) = if self.mon.is_home() {
             let shape = super::tray_strip::shape(cx);
@@ -632,14 +603,13 @@ impl RightIsland {
                 // (the battery says its level and what it is doing, as Windows' own does)
                 match s {
                     Status::Battery => super::sysstate::battery_tip(cx),
+                    Status::NetSpeed => net_speed_tip(self.net_speed),
                     // (the volume says its level, as Windows' own symbol does: issue 147, "the Volume % when changing the volume")
                     Status::Volume => volume_tip(rf_win::sysstatus::audio::snapshot().filter(|a| a.available).map(|a| (a.volume, a.muted))),
                     // (the IME's mode by its name, as Windows' own symbol says it; the symbol itself for an IME whose modes have no
                     // name here)
                     Status::ImeMode if self.ime_off() => crate::t!("IME devre dışı").to_string(),
                     Status::ImeMode => self.lang.mode.map_or_else(|| self.lang.ime.clone(), |m| super::island_menu::mode_name(m).to_string()),
-                    // (the input language with an IME: the IME in use by its name, when it can be told)
-                    Status::Language if self.lang.ime_layout => self.lang.tool.as_ref().map_or_else(|| super::status_card::name(s).to_string(), |t| t.name.clone()),
                     _ => super::status_card::name(s).to_string(),
                 },
             ),
@@ -677,14 +647,14 @@ impl RightIsland {
 
 /// What a click on one of the island's own buttons does: safe removal opens our own panel with the drives, Windows Security opens
 /// that app, the network and the volume symbol open the control centre. (The input language is the island's own:
-/// `RightIsland::open_methods_menu`; the island does not take the focus, so the window the user types in is still in front.)
+/// `RightIsland::switch_language`; the island does not take the focus, so the window the user types in is still in front.)
 fn run_status(which: Status, cx: &mut App) {
     match which {
         Status::Eject => super::panel::toggle_eject(cx),
         Status::Security => super::panel_parts::open_uri("windowsdefender:"),
-        // (the island's own: `RightIsland::open_methods_menu`, `RightIsland::toggle_ime`)
+        // (the island's own: `RightIsland::switch_language`, `RightIsland::toggle_ime`)
         Status::Language | Status::ImeMode => {}
-        Status::Network | Status::Volume | Status::Battery => open_controls(cx),
+        Status::Network | Status::Volume | Status::Battery | Status::NetSpeed => open_controls(cx),
     }
 }
 
@@ -741,12 +711,52 @@ fn battery_button(cx: &App, pal: Palette, k: f32) -> gpui::AnyElement {
     b.into_any_element()
 }
 
+/// The speed button: the bytes a second coming in over those going out, in four characters each ("1.2M", "340K"), in the same square as
+/// the other buttons, so the island keeps its width. Two dashes before the first reading.
+fn speed_button(speed: Option<rf_win::sysstatus::netspeed::Speed>, pal: Palette, k: f32) -> gpui::AnyElement {
+    use rf_win::sysstatus::netspeed::short;
+    let (hover, pressed) = (pal.hover_fill().hsla(), pal.press_plate().hsla());
+    let (down, up) = speed.map_or(("–".to_string(), "–".to_string()), |s| (short(s.down), short(s.up)));
+    let line = |arrow: &str, value: String| {
+        div()
+            .text_size(px(9. * k))
+            .line_height(px(11. * k))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(pal.text().hsla())
+            .child(SharedString::from(format!("{arrow}{value}")))
+    };
+    div()
+        .id("dock-netspeed")
+        .size(px(plan::BUTTON * k))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .rounded(px(8. * k))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .active(move |s| s.bg(pressed))
+        .child(line("↓", down))
+        .child(line("↑", up))
+        .into_any_element()
+}
+
+/// The speed button's tip: its name and the two speeds in full ("Ağ hızı: ↓ 1.2 MB/s  ↑ 340 KB/s").
+fn net_speed_tip(speed: Option<rf_win::sysstatus::netspeed::Speed>) -> String {
+    use rf_win::sysstatus::netspeed::long;
+    let name = crate::t!("Ağ hızı");
+    match speed {
+        Some(s) => format!("{name}: ↓ {}/s  ↑ {}/s", long(s.down), long(s.up)),
+        None => name.to_string(),
+    }
+}
+
 /// The input language as the island reads it. `RUSTYFILES_DOCK_LANG=ENG` stands in for a second keyboard layout on a PC that has one,
 /// so that the button can be looked at there (a developer's switch: a click still asks the window in front, which then has nothing
 /// to switch to).
 fn read_language() -> rf_win::inputlang::Current {
     match std::env::var("RUSTYFILES_DOCK_LANG") {
-        Ok(code) if !code.trim().is_empty() => rf_win::inputlang::Current { layouts: 2, methods: 2, code: rf_win::inputlang::short_code(&code, ""), ..Default::default() },
+        Ok(code) if !code.trim().is_empty() => rf_win::inputlang::Current { layouts: 2, code: rf_win::inputlang::short_code(&code, ""), ..Default::default() },
         _ => rf_win::inputlang::current(),
     }
 }
@@ -773,26 +783,6 @@ fn lang_button(id: &'static str, code: &str, pal: Palette, k: f32) -> gpui::AnyE
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(pal.text().hsla())
         .child(div().text_size(px(size * k)).line_height(px(line * k)).child(SharedString::from(code.to_string())))
-        .into_any_element()
-}
-
-/// The input language's button while the window in front types through an IME: the IME in use by its own icon, as Windows' taskbar
-/// shows it (`rf_win::inputlang::active_tool`); a keyboard while the IME in use cannot be told (with "a different input method for
-/// each app window" on) or its icon is not read yet.
-fn ime_button(icon: Option<std::sync::Arc<RenderImage>>, pal: Palette, k: f32) -> gpui::AnyElement {
-    let Some(icon) = icon else { return icon_button("dock-ime", L::Keyboard, pal, k).into_any_element() };
-    let (hover, pressed) = (pal.hover_fill().hsla(), pal.press_plate().hsla());
-    div()
-        .id("dock-ime")
-        .size(px(plan::BUTTON * k))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(8. * k))
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover))
-        .active(move |s| s.bg(pressed))
-        .child(gpui_kit::img(icon).size(px(20. * k)))
         .into_any_element()
 }
 
@@ -876,13 +866,9 @@ impl OwnTip {
     }
 }
 
-/// The bell, wearing its badge while there are notifications: the count on an accent pill at the glyph's top-right corner, in the
-/// colour that goes on the accent, as macOS' dock badge (issue 1953, where it was an 8-unit dot and easy to miss).
-fn bell_button(pal: Palette, badge: Option<usize>, k: f32, on_click: impl Fn(&mut App) + 'static) -> impl IntoElement {
+/// The bell, wearing a small dot in the system accent colour while there are notifications.
+fn bell_button(pal: Palette, dot: Option<Hsla>, k: f32, on_click: impl Fn(&mut App) + 'static) -> impl IntoElement {
     let (hover, pressed) = (pal.hover_fill().hsla(), pal.press_plate().hsla());
-    // the accent the app wears (Settings > Appearance moves it, and the Windows accent is the default) with the colour that goes on
-    // it, as the dock's panels take their pair: `Look`'s two colours.
-    let look = super::panel_parts::Look::of(pal);
     div()
         .id("dock-bell")
         .relative()
@@ -895,34 +881,8 @@ fn bell_button(pal: Palette, badge: Option<usize>, k: f32, on_click: impl Fn(&mu
         .hover(move |s| s.bg(hover))
         .active(move |s| s.bg(pressed))
         .child(Icon::new(L::Bell).size(px(STATUS_GLYPH * k)).text_color(pal.text().hsla()))
-        .when_some(badge, |d, count| {
-            d.child(
-                div()
-                    .absolute()
-                    .top(px(BELL_BADGE_TOP * k))
-                    .right(px(BELL_BADGE_RIGHT * k))
-                    .h(px(BELL_BADGE_H * k))
-                    .min_w(px(BELL_BADGE_H * k))
-                    .px(px(BELL_BADGE_PAD * k))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .bg(look.accent)
-                    .text_color(look.on_accent)
-                    .text_size(px(BELL_BADGE_TEXT * k))
-                    .line_height(px(BELL_BADGE_TEXT * 1.2 * k))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(badge_text(count)),
-            )
-        })
+        .when_some(dot, |d, color| d.child(div().absolute().top(px(BELL_DOT_TOP * k)).right(px(BELL_DOT_RIGHT * k)).size(px(BELL_DOT_SIZE * k)).rounded_full().bg(color)))
         .on_click(move |_, _, cx| on_click(cx))
-}
-
-/// What the bell's badge says for `count` notifications: the number, and "99+" from [`BELL_BADGE_MAX`] on (as macOS caps a dock badge
-/// it cannot fit).
-fn badge_text(count: usize) -> String {
-    if count > BELL_BADGE_MAX { format!("{BELL_BADGE_MAX}+") } else { count.to_string() }
 }
 
 impl RightIsland {
@@ -997,8 +957,8 @@ impl Render for RightIsland {
         // the panel's glass: the island paints no fill of its own over it (nothing of the row fades, so no frames are asked for).
         let fallback = fallback && super::grow_host::island_fade(self.mon, Kind::Right, cx).is_none();
         let (hover, pressed) = (pal.hover_fill().hsla(), pal.press_plate().hsla());
-        // every length below is a dock unit (the default size's logical px) times the side islands' size factor
-        let k = super::host::side_size_on(self.mon, cx);
+        // every length below is a dock unit (the default size's logical px) times the dock's size factor
+        let k = super::host::size_on(self.mon, cx);
         // what the layout says this island holds at this monitor's width: the width is reported again from a task, never from inside this render
         // (also when a setting changed what it holds: the "Show desktop" strip)
         if self.sync_content(cx) || (self.wanted_width(cx) - self.reported).abs() > 0.5 {
@@ -1016,8 +976,7 @@ impl Render for RightIsland {
         let (mon, home) = (self.mon, self.mon.is_home());
         let vertical = super::host::vertical(cx);
 
-        // the bell's badge: the count of notifications, while there are any (issue 1953)
-        let badge = super::notif_state::badge(cx);
+        let dot: Option<Hsla> = super::notif_state::dot_visible(cx).then(|| gpui_kit::rgb(cx.try_global::<super::look::Env>().map_or(0x0078D4, |e| e.accent)).into());
         let (network_icon, volume_icon) = (super::sysstate::network_icon(cx), super::sysstate::volume_icon(cx));
 
         // the island's own buttons, in the user's order (none on a secondary monitor's island, and none when the user hid them all)
@@ -1050,8 +1009,6 @@ impl Render for RightIsland {
                 let button = match which {
                     Status::Eject => icon_button("dock-eject", L::Eject, pal, k).into_any_element(),
                     Status::Security => icon_button("dock-security", L::ShieldCheck, pal, k).into_any_element(),
-                    // (as Windows' taskbar: the IME in use by its icon while the window in front types through one, else the language)
-                    Status::Language if self.lang.ime_layout => ime_button(self.lang_icon(), pal, k),
                     Status::Language => lang_button("dock-language", &self.lang.code, pal, k),
                     // (nothing to type in: a cross drawn as the other symbols are, as Windows' taskbar draws its own, not the letter)
                     Status::ImeMode if self.ime_off() => icon_button("dock-ime-mode", L::X, pal, k).into_any_element(),
@@ -1059,6 +1016,7 @@ impl Render for RightIsland {
                     Status::Network => icon_button("dock-network", network_icon, pal, k).into_any_element(),
                     Status::Volume => icon_button("dock-volume", volume_icon, pal, k).into_any_element(),
                     Status::Battery => battery_button(cx, pal, k),
+                    Status::NetSpeed => speed_button(self.net_speed, pal, k),
                 };
                 row = row.child(
                     div()
@@ -1099,10 +1057,7 @@ impl Render for RightIsland {
 
         // (keys are listened to, and focus tracked, only while a strip is drawn)
         let focus = tray.is_some().then(|| self.focus.get_or_insert_with(|| cx.focus_handle()).clone());
-        // the New Year's snow on the island's glass (seasonal.rs; the box is exactly the glass), none while the merged bar has it
-        let snow = (crate::seasonal::on(cx) && !self.glass.borrow().merged() && !super::snow_strip::covers(self.mon, cx)).then(|| crate::seasonal::snow_cap(None, rf_win::dock::layout::radius() * k, pal.mix < 0.5));
         super::host::island_box(pal, fallback, k)
-            .children(snow)
             // a right click: the island's menu for what is under the pointer (`island_menu`; Shift+Right-click always opens the full
             // glass menu; the controls are told from the glass by their boxes, `empty.rs::right_controls`, which mirror the row below
             // in its order and distances: tray strip, the island's own buttons, separator, clock, bell; change one, change both)
@@ -1135,7 +1090,7 @@ impl Render for RightIsland {
                             .when(!vertical, |d| d.ml(px(plan::RIGHT_GAP * k))).when(vertical, |d| d.mt(px(plan::RIGHT_GAP * k)))
                             .on_hover(cx.listener(|me, on: &bool, _, cx| me.own_hover(OwnTip::Bell, *on, cx)))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| super::tray_tip::press(cx))
-                            .child(bell_button(pal, badge, k, move |cx| open_notifications(mon, cx))),
+                            .child(bell_button(pal, dot, k, move |cx| open_notifications(mon, cx))),
                     )
                 })
                 .when(home && show_desktop_on(cx), |d| {
@@ -1198,31 +1153,19 @@ mod tests {
 
     #[test]
     fn status_glyphs_fit_within_buttons_and_separator_height() {
-        use super::{BELL_BADGE_H, BELL_BADGE_RIGHT, BELL_BADGE_TEXT, BELL_BADGE_TOP, STATUS_GLYPH, plan};
+        use super::{BELL_DOT_RIGHT, BELL_DOT_SIZE, BELL_DOT_TOP, STATUS_GLYPH, plan};
         use rf_win::dock::tray_strip as ts;
 
         assert!(STATUS_GLYPH >= ts::ICON);
         assert!(STATUS_GLYPH <= plan::RIGHT_SEP_HEIGHT, "status icons should not exceed the separator height");
         assert!(STATUS_GLYPH <= plan::BUTTON - 8.0, "status icons keep breathing room inside the 32-unit button");
 
-        // The bell's badge stays inside the button and sits over the glyph's top-right corner, as macOS' dock badge does (issue 1953).
+        // The bell badge stays anchored to the upper-right corner of the centered glyph across dock scales.
         let glyph_left = (plan::BUTTON - STATUS_GLYPH) / 2.0;
-        let badge_right = plan::BUTTON - BELL_BADGE_RIGHT;
-        assert!(badge_right <= plan::BUTTON, "the badge stays inside the button");
-        assert!(BELL_BADGE_TOP >= 0.0 && BELL_BADGE_TOP + BELL_BADGE_H <= plan::BUTTON, "the badge stays inside the button");
-        assert!(BELL_BADGE_TOP + BELL_BADGE_H > glyph_left, "the badge reaches the bell's own corner");
-        assert!(badge_right > glyph_left + STATUS_GLYPH / 2.0, "the badge sits over the glyph's right half, not beside it");
-        assert!(BELL_BADGE_H > 8.0, "taller than the dot it replaces");
-        assert!(BELL_BADGE_TEXT + 2.0 <= BELL_BADGE_H, "the digits have room inside the pill");
-    }
-
-    #[test]
-    fn the_bell_badge_shows_the_count_and_99_plus_beyond_it() {
-        assert_eq!(super::badge_text(0), "0");
-        assert_eq!(super::badge_text(1), "1");
-        assert_eq!(super::badge_text(42), "42");
-        assert_eq!(super::badge_text(99), "99");
-        assert_eq!(super::badge_text(100), "99+");
-        assert_eq!(super::badge_text(4000), "99+");
+        let glyph_right = glyph_left + STATUS_GLYPH;
+        let dot_right = plan::BUTTON - BELL_DOT_RIGHT;
+        let dot_left = dot_right - BELL_DOT_SIZE;
+        assert!(dot_left >= glyph_left && dot_right <= glyph_right + 1.0);
+        assert!(BELL_DOT_TOP >= glyph_left - 1.0 && BELL_DOT_TOP + BELL_DOT_SIZE <= glyph_right);
     }
 }
