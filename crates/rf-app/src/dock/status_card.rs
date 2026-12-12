@@ -28,6 +28,7 @@ pub fn name(which: Status) -> &'static str {
         Status::Network => t!("Ağ"),
         Status::Volume => t!("Ses"),
         Status::Battery => t!("Pil"),
+        Status::NetSpeed => t!("Ağ hızı"),
     }
 }
 
@@ -41,13 +42,14 @@ pub fn icon(which: Status) -> L {
         Status::Network => L::Wifi,
         Status::Volume => L::Volume2,
         Status::Battery => L::BatteryFull,
+        Status::NetSpeed => L::ArrowUpDown,
     }
 }
 
 /// What the card says under its title. (The sentence about the input language is a text of its own: it came later, and the first
 /// one keeps its translations.)
 fn desc() -> String {
-    format!("{} {}", t!("Sağ adanın kendi simgelerinin sırası ve hangilerinin görüneceği. Listede üstte olan solda durur. Sırayı oklarla, satırı sürükleyerek ya da simgeyi Dock'un üzerinde sürükleyerek değiştirebilirsiniz. Güvenli kaldırma simgesi yalnızca çıkarılabilir bir sürücü takılıyken görünür."), t!("Giriş dili simgesi yalnızca birden fazla giriş yöntemi (klavye düzeni ya da IME) varken görünür; IME ile yazarken IME'nin modu da yanında görünür."))
+    format!("{} {}", t!("Sağ adanın kendi simgelerinin sırası ve hangilerinin görüneceği. Listede üstte olan solda durur. Sırayı oklarla, satırı sürükleyerek ya da simgeyi Dock'un üzerinde sürükleyerek değiştirebilirsiniz. Güvenli kaldırma simgesi yalnızca çıkarılabilir bir sürücü takılıyken görünür."), t!("Giriş dili simgesi yalnızca birden fazla klavye düzeni varken görünür; IME ile yazarken IME'nin modu da yanında görünür."))
 }
 
 /// A row of the list while it is dragged: which button, the row it came from, and its name (the picture that follows the pointer).
